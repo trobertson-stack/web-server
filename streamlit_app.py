@@ -1,140 +1,80 @@
-import random
-import string
+import json
+import ssl
 import time
+import urllib.request
 import streamlit as st
+from web_lobby.bin_store import MAPS_META, TEAM_BADGES
 
 st.set_page_config(
-    page_title="Heroes of the Nexus — Online Lobby",
+    page_title="Heroes of the Nexus — WAN Lobby Server",
     page_icon="⚔️",
     layout="wide",
 )
 
-TEAM_SLOTS = ["blue", "red", "gold", "emerald", "violet", "silver"]
-MAPS_LIST = {
-    "crossroads": ("Nexus Crossroads (2P)", 2),
-    "ashfall": ("Ashfall Caldera (2P)", 2),
-    "titans_reach": ("Titan's Reach (2P Grand)", 2),
-    "triforce": ("Triforce Citadel (3P Triangle)", 3),
-    "spiderweb": ("Arachnid Nexus (6P Web)", 6),
-    "gauntlet": ("The Gauntlet (3P Two-Front)", 3),
-}
-ROOM_TTL_SECONDS = 900
+# Point both streamlit_app.py and network/https_probe.py to your cloud REST endpoint
+CLOUD_STORE_URL = st.secrets.get("CLOUD_STORE_URL", "https://npoint.io")
 
 
-@st.cache_resource
-def get_server_store():
-    return {"rooms": {}}
+def _http_json(method="GET", payload=None):
+    ctx = ssl._create_unverified_context()
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"User-Agent": "HOTN-Streamlit/1.0", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(CLOUD_STORE_URL, data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=5.0, context=ctx) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
 
 
-def _prune_stale_rooms(rooms):
-    now = time.time()
-    for rid in [k for k, v in rooms.items() if now - v["updated_at"] > ROOM_TTL_SECONDS]:
-        del rooms[rid]
-
-
-def _generate_room_id(rooms):
-    while True:
-        rid = "".join(random.choices(string.ascii_uppercase + string.digits, k=5))
-        if rid not in rooms:
-            return rid
-
-
-store = get_server_store()
-rooms = store["rooms"]
-_prune_stale_rooms(rooms)
-
-st.title("⚔️ HEROES OF THE NEXUS — ONLINE LOBBY")
-st.caption("Live Multiplayer Matchmaking & Staging Server • `https://hotnv1.streamlit.app/`")
-
-# --- Create a New Match Room ---
-with st.expander("➕ CREATE NEW MATCH ROOM", expanded=True):
-    c1, c2, c3 = st.columns([2, 2, 1])
-    room_title = c1.text_input("Room Name", value="Nexus Skirmish")
-    map_choice = c2.selectbox(
-        "Battleground Map",
-        options=list(MAPS_LIST.keys()),
-        format_func=lambda k: MAPS_LIST[k][0],
-    )
-    host_ip = c3.text_input("Host IP / Relay", value="hotnv1.streamlit.app")
-
-    if st.button("🚀 Create Room", type="primary"):
-        rid = _generate_room_id(rooms)
-        _, max_p = MAPS_LIST[map_choice]
-        rooms[rid] = {
-            "id": rid,
-            "name": (room_title or f"Room {rid}")[:36],
-            "map_key": map_choice,
-            "host_ip": host_ip.strip(),
-            "max_players": max_p,
-            "ready": {"blue": False},
-            "chat": [{"team": "blue", "text": f"Room {rid} created!"}],
-            "started": False,
-            "updated_at": time.time(),
+def fetch_rooms():
+    try:
+        db = _http_json("GET")
+        rooms = db.get("rooms", {}) if isinstance(db, dict) else {}
+        now = time.time()
+        return {
+            rid: r for rid, r in rooms.items()
+            if now - r.get("updated_at", 0) <= (600 if r.get("started") else 60)
         }
-        st.session_state["active_room"] = rid
-        st.session_state["my_team"] = "blue"
-        st.rerun()
+    except Exception:
+        return {}
+
+
+def push_rooms(rooms):
+    try:
+        _http_json("POST", {"rooms": rooms})
+    except Exception as exc:
+        st.error(f"Cloud sync error: {exc}")
+
+
+rooms = fetch_rooms()
+total_players = sum(len(r.get("ready", {})) + r.get("spectators", 0) for r in rooms.values())
+
+st.title("⚔️ HEROES OF THE NEXUS — WAN LOBBY SERVER")
+st.caption("Cloud Matchmaking Dashboard • `https://streamlit.app`")
+
+m1, m2, m3, m4 = st.columns([1, 1, 1, 1.2])
+m1.metric("Server Status", "🟢 ONLINE")
+m2.metric("Active WAN Rooms", len(rooms))
+m3.metric("Connected Heroes", total_players)
+auto_refresh = m4.toggle("🔄 Auto-Refresh (3s)", value=True)
 
 st.divider()
 
-# --- Active Rooms Browser ---
-col_hdr, col_ref = st.columns([4, 1])
-col_hdr.subheader(f"🌐 Active Match Rooms ({len(rooms)})")
-if col_ref.button("🔄 Refresh"):
-    st.rerun()
-
 if not rooms:
-    st.info("No active match rooms yet. Click **🚀 Create Room** above to host one!")
+    st.info("No active WAN rooms right now. Open the game and click **WAN ONLINE LOBBY → + CREATE**!")
 else:
-    for rid, r in list(rooms.items()):
-        r["updated_at"] = time.time()
-        map_label, _ = MAPS_LIST.get(r["map_key"], (r["map_key"], 2))
-        status_txt = "🔥 IN BATTLE" if r["started"] else "⏳ WAITING FOR PLAYERS"
-
+    for rid, r in rooms.items():
+        map_label, _ = MAPS_META.get(r.get("map_key", "crossroads"), ("Battleground", 2))
+        status = "🔥 IN BATTLE" if r.get("started") else "⏳ STAGING LOBBY"
         with st.container(border=True):
-            top_l, top_r = st.columns([3, 1])
-            top_l.markdown(f"### `[{rid}]` {r['name']} — **{map_label}**")
-            top_l.caption(f"Players: **{len(r['ready'])}/{r['max_players']}** • Host: `{r['host_ip']}` • {status_txt}")
+            st.markdown(f"### `[{rid}]` {r.get('name', 'Nexus Match')} — **{map_label}** • {status}")
+            factions = "  |  ".join(
+                f"{TEAM_BADGES.get(t, t.upper())}: {'✅ READY' if ok else '⌛ WAITING'}"
+                for t, ok in r.get("ready", {}).items()
+            )
+            st.markdown(f"{factions}  •  👁️ Spectators: **{r.get('spectators', 0)}**")
 
-            in_this_room = st.session_state.get("active_room") == rid
-            if not in_this_room and len(r["ready"]) < r["max_players"] and not r["started"]:
-                if top_r.button(f"⚔️ Join [{rid}]", key=f"join_{rid}"):
-                    slot = next((t for t in TEAM_SLOTS if t not in r["ready"]), None)
-                    if slot:
-                        r["ready"][slot] = False
-                        r["chat"].append({"team": slot, "text": f"{slot.upper()} joined the lobby."})
-                        st.session_state["active_room"] = rid
-                        st.session_state["my_team"] = slot
-                        st.rerun()
-
-            # Faction Slots & Ready Check
-            slot_cols = st.columns(max(1, len(r["ready"])))
-            for idx, (t_name, is_ready) in enumerate(r["ready"].items()):
-                slot_cols[idx].markdown(f"**{t_name.upper()}**: {'✅ READY' if is_ready else '⌛ NOT READY'}")
-
-            # Staging Controls if joined
-            if in_this_room:
-                my_t = st.session_state.get("my_team", "blue")
-                b1, b2, b3 = st.columns(3)
-                if b1.button("✅ Toggle Ready", key=f"rdy_{rid}"):
-                    r["ready"][my_t] = not r["ready"].get(my_t, False)
-                    st.rerun()
-                if my_t == "blue" and b2.button("🔥 Start Battle", key=f"start_{rid}"):
-                    r["started"] = True
-                    st.rerun()
-                if b3.button("🚪 Leave Room", key=f"leave_{rid}"):
-                    r["ready"].pop(my_t, None)
-                    if not r["ready"]:
-                        del rooms[rid]
-                    st.session_state.pop("active_room", None)
-                    st.rerun()
-
-                chat_msg = st.text_input("Lobby Chat", key=f"chat_in_{rid}", placeholder="Say hello to your lobby...")
-                if st.button("Send", key=f"send_{rid}") and chat_msg.strip():
-                    r["chat"].append({"team": my_t, "text": chat_msg.strip()[:60]})
-                    r["chat"] = r["chat"][-14:]
-                    st.rerun()
-
-            if r["chat"]:
-                for c in r["chat"][-5:]:
-                    st.text(f"[{c['team'].upper()}]: {c['text']}")
+if auto_refresh:
+    time.sleep(3.0)
+    st.rerun()
