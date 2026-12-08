@@ -1,5 +1,5 @@
-from web_lobby.bin_store import load_rooms
-from web_lobby.staging_view import render_staging_room
-from web_lobby.browser_view import render_create_and_browse
+from web_lobby.cloud_store import fetch_rooms
+from web_lobby.staging_panel import render_staging_panel
+from web_lobby.match_browser import render_match_browser
 
-__all__ = ["load_rooms", "render_staging_room", "render_create_and_browse"]
+__all__ = ["fetch_rooms", "render_staging_panel", "render_match_browser"]
